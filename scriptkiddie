@@ -1,0 +1,190 @@
+-- CamLock_Arsenal.lua
+-- Hard-lock Head cam — zero drift, 100% on-target while locked
+-- PC toggle Q / Mobile button
+-- LocalScript → StarterPlayerScripts
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace        = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
+local Camera      = Workspace.CurrentCamera
+
+-- ── Config ────────────────────────────────────────────────────────────────────
+local CFG = {
+    LOCK_KEY        = Enum.KeyCode.Q,
+    LOCK_FOV_DEG    = 360,          -- full sphere acquisition — nearest wins regardless of aim direction
+    MAX_RANGE       = 300,
+    AIM_PART        = "Head",
+    MOBILE_BTN_SIZE = UDim2.new(0, 70, 0, 70),
+    MOBILE_BTN_POS  = UDim2.new(1, -90, 1, -160),
+}
+
+-- ── State ─────────────────────────────────────────────────────────────────────
+local locked        = false
+local currentTarget = nil
+local isMobile      = UserInputService.TouchEnabled and
+                      not UserInputService.KeyboardEnabled
+
+-- ── Team check ────────────────────────────────────────────────────────────────
+local function isEnemy(player)
+    if player == LocalPlayer then return false end
+    if not LocalPlayer.Team or not player.Team then return true end
+    return player.Team ~= LocalPlayer.Team
+end
+
+-- ── Line of sight ─────────────────────────────────────────────────────────────
+local function hasLineOfSight(origin, targetPart)
+    local dir    = targetPart.Position - origin
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {
+        LocalPlayer.Character,
+        targetPart.Parent,
+    }
+    return Workspace:Raycast(origin, dir, params) == nil
+end
+
+-- ── Nearest visible enemy Head, alive, any elevation ─────────────────────────
+local function findBestTarget()
+    local character = LocalPlayer.Character
+    if not character then return nil end
+
+    local camPos       = Camera.CFrame.Position
+    local bestTarget   = nil
+    local bestDistance = math.huge
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if not isEnemy(player) then continue end
+
+        local char = player.Character
+        if not char then continue end
+
+        local humanoid = char:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health <= 0 then continue end
+
+        local head = char:FindFirstChild(CFG.AIM_PART)
+        if not head then continue end
+
+        local distance = (head.Position - camPos).Magnitude
+        if distance > CFG.MAX_RANGE then continue end
+
+        if not hasLineOfSight(camPos, head) then continue end
+
+        if distance < bestDistance then
+            bestDistance = distance
+            bestTarget   = head
+        end
+    end
+
+    return bestTarget
+end
+
+-- ── Hard camera lock — no lerp, no drift, camera sits on Head every frame ────
+local function applyCamLock()
+    if not currentTarget then return end
+
+    local char     = currentTarget.Parent
+    local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+
+    -- Target dead — snap to next nearest immediately
+    if not humanoid or humanoid.Health <= 0 then
+        currentTarget = findBestTarget()
+        if not currentTarget then return end
+    end
+
+    -- Wall check — re-acquire, don't drop lock
+    if not hasLineOfSight(Camera.CFrame.Position, currentTarget) then
+        currentTarget = findBestTarget()
+        if not currentTarget then return end
+    end
+
+    -- Hard CFrame set — camera position preserved, look direction locked to Head
+    -- No lerp. Camera is ON the target every single frame.
+    local camPos = Camera.CFrame.Position
+    Camera.CFrame = CFrame.new(camPos, currentTarget.Position)
+    Camera.CameraType = Enum.CameraType.Scriptable
+end
+
+-- ── Toggle ────────────────────────────────────────────────────────────────────
+local function engageLock()
+    locked        = true
+    currentTarget = findBestTarget()
+end
+
+local function releaseLock()
+    locked            = false
+    currentTarget     = nil
+    Camera.CameraType = Enum.CameraType.Custom
+end
+
+local function toggleLock()
+    if locked then releaseLock() else engageLock() end
+end
+
+-- ── PC mode ───────────────────────────────────────────────────────────────────
+local function initPC()
+    UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if input.KeyCode == CFG.LOCK_KEY then
+            toggleLock()
+        end
+    end)
+end
+
+-- ── Mobile mode ───────────────────────────────────────────────────────────────
+local function initMobile()
+    local screenGui             = Instance.new("ScreenGui")
+    screenGui.Name              = "CamLockGui"
+    screenGui.ResetOnSpawn      = false
+    screenGui.Parent            = PlayerGui
+
+    local btn                   = Instance.new("TextButton")
+    btn.Size                    = CFG.MOBILE_BTN_SIZE
+    btn.Position                = CFG.MOBILE_BTN_POS
+    btn.AnchorPoint             = Vector2.new(1, 1)
+    btn.BackgroundColor3        = Color3.fromRGB(20, 20, 20)
+    btn.TextColor3              = Color3.fromRGB(255, 255, 255)
+    btn.Text                    = "🔒 LOCK"
+    btn.TextSize                = 13
+    btn.Font                    = Enum.Font.GothamBold
+    btn.BorderSizePixel         = 0
+    btn.Parent                  = screenGui
+
+    local corner                = Instance.new("UICorner")
+    corner.CornerRadius         = UDim.new(0, 12)
+    corner.Parent               = btn
+
+    local function updateBtn()
+        if locked then
+            btn.BackgroundColor3 = Color3.fromRGB(200, 40, 40)
+            btn.Text             = "🔓 LOCKED"
+        else
+            btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+            btn.Text             = "🔒 LOCK"
+        end
+    end
+
+    btn.Activated:Connect(function()
+        toggleLock()
+        updateBtn()
+    end)
+end
+
+-- ── Mode init ─────────────────────────────────────────────────────────────────
+if isMobile then
+    initMobile()
+else
+    initPC()
+end
+
+-- ── Heartbeat — hard lock runs every frame ────────────────────────────────────
+RunService.Heartbeat:Connect(function()
+    if not locked then return end
+    if not currentTarget then
+        currentTarget = findBestTarget()
+    end
+    applyCamLock()
+end)
